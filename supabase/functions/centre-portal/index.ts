@@ -189,6 +189,8 @@ Deno.serve(async (req) => {
     const action = String(b.action || "");
     // cron tick (mail_tick insert) or manual flush with the server key
     if ((b.table === "mail_tick" || b.table === "centre_notify_queue" || action === "flush") && isServer(req)) return json({ ok: true, ...(await flush()) });
+    // the Telegram secretary (server key) sends a patient to its centre
+    if (action === "send" && isServer(req)) return json({ ok: true, sent: await sendPatient(String(b.patientId || "")) });
     const me = await caller(req);
     if (!me) return json({ error: "Sign in again." }, 401);
 
