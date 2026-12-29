@@ -629,8 +629,10 @@ function openEmail(id){
       ${linked?`<button class="btn" data-patient="${linked.id}">Open patient: ${h(linked.name)}</button>`:`<button class="btn" id="eMk">Create patient from this email</button>`}
       <select id="eKind" class="btn" aria-label="Type">${["application","question","other"].map(k=>`<option ${e.kind===k?'selected':''}>${k}</option>`).join("")}</select>
     </div>
+    ${e.secretary&&e.secretary.summary?`<div class="banner" style="margin:0"><b>Secretary:</b> ${h(e.secretary.summary)}${e.secretary.centre?` · centre: ${h(e.secretary.centre)}`:""} <span class="chip">${h({waiting:"waiting on Telegram",done:"handled on Telegram",ignored:"ignored",error:"error",working:"preparing"}[e.secretary.status]||e.secretary.status||"")}</span></div>`:""}
     <div class="section-l">Reply</div>
     <div class="actions"><button class="btn primary" id="eDraft">${e.draftReply?'Write a new draft':'Draft a reply'}</button>
+      ${S.settings.telegram&&S.settings.telegram.chatId?`<button class="btn" id="eTg">Send to Telegram</button>`:""}
       <select id="eTpl" class="btn" aria-label="Insert from reply library"><option value="">Insert from reply library…</option>${S.replies.map(r=>`<option value="${r.id}">${h(r.title)} (${h(r.lang)})</option>`).join("")}</select></div>
     <textarea id="eReply" rows="12" style="background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px;width:100%">${h(e.draftReply||"")}</textarea>
     <div class="actions"><button class="btn primary" id="eSend">${e.site==="TN"?"Send…":"Open in mail app…"}</button><button class="btn" id="eCopy">Copy reply</button><button class="btn" id="eSaveDraft">Save draft</button>
@@ -643,6 +645,7 @@ function openEmail(id){
   $("eCopy").onclick=()=>copy($("eReply").value);
   $("eSaveDraft").onclick=async()=>{ await db.doc("emails/"+id).update({draftReply:$("eReply").value}); toast("Draft saved"); };
   $("eDraft").onclick=()=>draftReply(e);
+  if($("eTg")) $("eTg").onclick=async()=>{ const b=$("eTg"); b.disabled=true; b.textContent="Preparing…"; try{ const r=await secretaryCall({action:"process",emailId:e.id}); toast(r.ok?"Sent to your Telegram":"Not sent: "+(r.skipped||"")); }catch(err){ toast(String(err.message||err)); } b.disabled=false; b.textContent="Send to Telegram"; };
   if(!e.draftReply&&!e.answered&&e.kind!=="other"){ try{ const d=e.site==="TN"?tplDraft(e):localDraft(e); if(d) $("eReply").value=d; }catch(_){} }
   $("eSend").onclick=async()=>{ const t=$("eReply").value; if(t!==(e.draftReply||"")) await db.doc("emails/"+id).update({draftReply:t}); openCompose({site:e.site,to:e.from,subject:/^re:/i.test(e.subject||"")?e.subject:"Re: "+(e.subject||""),text:t,emailId:e.id,patientId:e.patientId}); };
 }
@@ -908,7 +911,7 @@ function viewInvoices(v){
   v.innerHTML=`<div class="head"><h2>Invoices</h2><span class="sub">Unpaid: ${Object.entries(tot.unpaid).map(([c,n])=>money(n,c)).join(" · ")||"none"} · Paid: ${Object.entries(tot.paid).map(([c,n])=>money(n,c)).join(" · ")||"none"}</span><button class="btn primary" id="newI">New invoice</button></div>
   <section class="panel"><div class="tablewrap"><table class="list"><thead><tr><th>Number</th><th>Patient</th><th>Site</th><th>Issued</th><th>Due</th><th>Amount</th><th>Status</th></tr></thead><tbody>
   ${list.map(i=>`<tr data-invoice="${i.id}"><td class="money">${h(i.number)}${i.example?'<span class="ex">example</span>':''}</td><td>${h(patientName(i.patientId))}</td><td><span class="site-tag">${h(i.site)}</span></td><td>${fmtDate(i.issued)}</td><td>${fmtDate(i.due)}</td><td class="money">${money(invTotal(i),i.currency)}</td>
-  <td><span class="chip ${i.status==='paid'?'ok':(i.due&&i.due<today())?'red':'warn'}">${i.status==='paid'?'Paid':(i.due&&i.due<today())?'Overdue':'Unpaid'}</span></td></tr>`).join("")}</tbody></table></div>
+  <td><span class="chip ${i.status==='paid'?'ok':i.draft?'':(i.due&&i.due<today())?'red':'warn'}">${i.status==='paid'?'Paid':i.draft?'Draft (Telegram)':(i.due&&i.due<today())?'Overdue':'Unpaid'}</span></td></tr>`).join("")}</tbody></table></div>
   ${list.length?"":`<div class="empty">No invoices yet. Open a patient and choose “Create invoice”: sessions and price fill in by themselves.</div>`}</section>`;
   $("newI").onclick=()=>{ const p=S.patients.filter(siteOk)[0]; if(!p){toast("Add a patient first");return;} newInvoice(p); };
 }
@@ -1403,10 +1406,27 @@ function openReply(id){
 }
 
 /* ---------- Settings ---------- */
+/* Telegram secretary (Edge Function "secretary"): every new patient email arrives on Telegram with the reply, centre and invoice ready */
+async function secretaryCall(body){ const {data,error}=await window.dwSupabase.functions.invoke("secretary",{body}); if(error){ let m=error.message; try{ m=(await error.context.json()).error||m; }catch{} throw new Error(m); } if(data&&data.error) throw new Error(data.error); return data; }
+async function tgBox(){
+  const box=$("tgBox"); if(!box) return;
+  let s; try{ s=await secretaryCall({action:"status"}); }catch(e){ box.innerHTML=`<span class="sub">The secretary isn't reachable yet (${h(e.message)}).</span>`; return; }
+  if(!$("tgBox")) return;
+  if(!s.token){ box.innerHTML=`<span class="sub">Add the secret <b>TELEGRAM_BOT_TOKEN</b> in Supabase → Edge Functions → Secrets.</span>`; return; }
+  box.innerHTML=s.linked?`<p style="margin:0 0 10px">✅ Connected to <b>${h(s.chatName||"your Telegram")}</b>${s.bot?` via @${h(s.bot)}`:""}. Every new patient email comes to Telegram with a summary, the suggested centre, the invoice and the reply. Tap ✅ there to send.</p>
+      <div class="actions"><button class="btn" id="tgTest">Send a test message</button><button class="btn" id="tgLink">Connect again</button><button class="btn danger" id="tgOff">Disconnect</button></div>`
+    :`<p style="margin:0 0 10px">Get every new client on Telegram: a short summary, the centre I suggest, the invoice ready and the reply to send. One tap on ✅ sends the reply with the invoice and passes the patient to the centre.</p><div class="actions"><button class="btn primary" id="tgLink">Connect Telegram</button></div>`;
+  box.insertAdjacentHTML("beforeend",`<div class="sub" id="tgMsg" style="margin-top:8px">${s.gemini?"":"Tip: with a Gemini key (GEMINI_API_KEY) the summaries are smarter."}</div>`);
+  const msg=$("tgMsg");
+  $("tgLink").onclick=async()=>{ msg.textContent="Opening Telegram…"; const w=window.open("","_blank"); try{ const r=await secretaryCall({action:"link"}); if(w) w.location=r.url; else location.href=r.url; msg.innerHTML=`In Telegram, tap <b>Start</b>. Then come back here. <a href="${h(r.url)}" target="_blank">Open Telegram again</a>`; let n=0; const iv=setInterval(async()=>{ n++; const s2=await secretaryCall({action:"status"}).catch(()=>null); if(s2&&s2.linked){ clearInterval(iv); toast("Telegram connected"); tgBox(); } if(n>40) clearInterval(iv); },3000); }catch(e){ if(w) w.close(); msg.textContent=String(e.message||e); } };
+  if($("tgTest")) $("tgTest").onclick=async()=>{ try{ await secretaryCall({action:"test"}); toast("Test sent to Telegram"); }catch(e){ msg.textContent=String(e.message||e); } };
+  if($("tgOff")) $("tgOff").onclick=async()=>{ const b=$("tgOff"); if(!b.dataset.sure){ b.dataset.sure=1; b.textContent="Tap again to disconnect"; return; } await secretaryCall({action:"unlink"}); tgBox(); };
+}
 function viewSettings(v){
   const st=S.settings, c=st.company||{};
   v.innerHTML=`<div class="head"><h2>Settings</h2><button class="btn" id="sCentres">Dialysis centres (${centresFor(S.site).length})</button></div>
   <div style="display:flex;flex-direction:column;gap:18px">
+  <section class="panel"><h3>Telegram secretary</h3><div style="padding:16px" id="tgBox"><span class="sub">Checking…</span></div></section>
   <section class="panel"><h3>Logo on invoices</h3><div style="padding:16px" class="logo-prev">
     ${st.logoUrl?`<img src="${h(st.logoUrl)}" alt="Dialysis Worldwide logo">`:`<span class="sub">No logo uploaded yet. Invoices show a simple “Dialysis Worldwide” mark until you add yours.</span>`}
     <label class="btn" for="logoIn">Upload logo (PNG or JPG)</label><input type="file" id="logoIn" accept="image/png,image/jpeg" hidden></div></section>
@@ -1427,6 +1447,7 @@ function viewSettings(v){
   <div class="actions"><button class="btn primary" id="sSave">Save settings</button>
    ${[...S.emails,...S.patients,...S.invoices].some(x=>x.example)?`<button class="btn danger" id="sEx">Remove example records</button>`:""}</div>
   </div>`;
+  tgBox();
   $("sCentres").onclick=()=>go("centres"); $("sSave").onclick=async()=>{
     const sites=JSON.parse(JSON.stringify(st.sites||{}));
     document.querySelectorAll("[data-s]").forEach(el=>{const [k,f]=el.dataset.s.split("."); sites[k]=sites[k]||{}; sites[k][f]=f==="price"?(el.value===""?"":Number(el.value)):el.value;});
