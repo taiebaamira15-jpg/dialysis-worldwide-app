@@ -185,6 +185,8 @@ const stripInvoiceLine = (text: string) => text.split("\n\n").filter((p) => !/(f
 // ---------- Gemini (optional) ----------
 const GAPI = "https://generativelanguage.googleapis.com/v1beta";
 let gModels: string[] = [];
+let gOk = "";            // last model that answered: tried first next time
+const gBad = new Set<string>(); // models this key cannot use
 async function gemini(prompt: string, opt: { parts?: any[]; budget?: number; smart?: boolean; temperature?: number } = {}) {
   const key = env("GEMINI_API_KEY"); if (!key) return null;
   if (!gModels.length) {
@@ -199,13 +201,15 @@ async function gemini(prompt: string, opt: { parts?: any[]; budget?: number; sma
   }
   const t0 = Date.now(), budget = opt.budget || 20000;
   // for chat: a full 2.x flash first (better writing), then the lite ones
-  const order = opt.smart ? [...gModels.filter((n) => /2\.\d-flash$|2\.\d-flash-latest|flash-latest/.test(n) && !/lite/.test(n)), ...gModels].filter((n, i, a) => a.indexOf(n) === i) : gModels;
+  const order = (gOk ? [gOk, ...gModels.filter((n) => n !== gOk)] : gModels).filter((n) => !gBad.has(n));
   for (const m of order.slice(0, 3)) {
     if (Date.now() - t0 > budget - 2000) break;
-    const r = await fetch(`${GAPI}/models/${m}:generateContent?key=${key}`, { method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(Math.max(3000, budget - (Date.now() - t0))),
+    const r = await fetch(`${GAPI}/models/${m}:generateContent?key=${key}`, { method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(Math.max(3000, Math.min(12000, budget - (Date.now() - t0)))),
       body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }, ...(opt.parts || [])] }], generationConfig: { temperature: opt.temperature ?? 0.1, responseMimeType: "application/json" } }) }).catch((e) => { console.log("gemini", m, String(e)); return null; });
     console.log("gemini", m, r?.status, Date.now() - t0, "ms");
+    if (r && (r.status === 404 || r.status === 400)) gBad.add(m);
     if (!r?.ok) continue;
+    gOk = m;
     const t = (await r.json())?.candidates?.[0]?.content?.parts?.map((x: any) => x.text).join("") || "";
     try { return JSON.parse(t.replace(/^```(json)?|```$/g, "").trim()); } catch { continue; }
   }
