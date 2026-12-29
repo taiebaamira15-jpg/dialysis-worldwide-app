@@ -49,7 +49,7 @@ const rid = () => crypto.randomUUID().replace(/-/g, "").slice(0, 16);
 const TOKEN = env("TELEGRAM_BOT_TOKEN");
 async function tg(method: string, body: Record<string, unknown>) {
   if (!TOKEN) throw new Error("TELEGRAM_BOT_TOKEN is not set in Supabase → Edge Functions → Secrets.");
-  const r = await fetch(`https://api.telegram.org/bot${TOKEN}/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const r = await fetch(`https://api.telegram.org/bot${TOKEN}/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
   const j = await r.json().catch(() => ({}));
   if (!j.ok) throw new Error(`Telegram ${method}: ${j.description || r.status}`);
   return j.result;
@@ -188,17 +188,20 @@ let gModels: string[] = [];
 async function gemini(prompt: string) {
   const key = env("GEMINI_API_KEY"); if (!key) return null;
   if (!gModels.length) {
-    const r = await fetch(`${GAPI}/models?pageSize=200&key=${key}`); if (!r.ok) return null;
+    const r = await fetch(`${GAPI}/models?pageSize=200&key=${key}`, { signal: AbortSignal.timeout(8000) }).catch(() => null); if (!r?.ok) return null;
     const names: string[] = ((await r.json()).models || []).filter((m: any) => (m.supportedGenerationMethods || []).includes("generateContent"))
       .map((m: any) => String(m.name).replace(/^models\//, "")).filter((n: string) => /flash/.test(n) && !/image|tts|audio|live|thinking|exp|preview|embed/.test(n));
     const score = (n: string) => (/latest/.test(n) ? 5 : 0) + (/lite/.test(n) ? -3 : 0) + parseFloat((n.match(/gemini-(\d+(?:\.\d+)?)/) || [, "0"])[1]!) * 10;
     gModels = names.sort((a, b) => score(b) - score(a));
     if (env("GEMINI_MODEL")) gModels.unshift(env("GEMINI_MODEL"));
   }
-  for (const m of gModels.slice(0, 4)) {
-    const r = await fetch(`${GAPI}/models/${m}:generateContent?key=${key}`, { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { temperature: 0.1, responseMimeType: "application/json" } }) });
-    if (!r.ok) continue;
+  const t0 = Date.now();
+  for (const m of gModels.slice(0, 3)) {
+    if (Date.now() - t0 > 30000) break;
+    const r = await fetch(`${GAPI}/models/${m}:generateContent?key=${key}`, { method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { temperature: 0.1, responseMimeType: "application/json" } }) }).catch((e) => { console.log("gemini", m, String(e)); return null; });
+    console.log("gemini", m, r?.status, Date.now() - t0, "ms");
+    if (!r?.ok) continue;
     const t = (await r.json())?.candidates?.[0]?.content?.parts?.map((x: any) => x.text).join("") || "";
     try { return JSON.parse(t.replace(/^```(json)?|```$/g, "").trim()); } catch { continue; }
   }
@@ -345,7 +348,9 @@ async function processEmail(id: string, force = false) {
 }
 async function prepare(id: string, e: any, chat: number, force: boolean) {
 
+  console.log("secretary: reading", id);
   const x = (await readEmail(e)) || {};
+  console.log("secretary: read done", !!x.summary);
   if (x.isPatientRequest === false && !e.patientId && !force) { await merge("emails", id, { secretary: { at: nowISO(), status: "skipped", summary: x.summary || "" } }); return { skipped: "not a patient request" }; }
 
   // patient: linked, same email/phone, or new (applications only)
@@ -370,6 +375,7 @@ async function prepare(id: string, e: any, chat: number, force: boolean) {
     if (!e.patientId) await merge("emails", id, { patientId: pid });
   }
 
+  console.log("secretary: patient", p?.id, created);
   // centre suggestion
   const partners = await partnerCentres();
   const options = suggestCentres(e.site, p?.city || x.city || "", partners);
@@ -393,6 +399,7 @@ async function prepare(id: string, e: any, chat: number, force: boolean) {
   if (reply && inv) reply = withInvoiceLine(reply, L, inv);
   const sec = { at: nowISO(), status: "waiting", summary: x.summary || "", patientId: p?.id || "", created, invoiceId: invId, centre: centre?.name || "", options, lang: L };
   await merge("emails", id, { draftReply: reply, secretary: sec });
+  console.log("secretary: telegram");
   const msg = await tg("sendMessage", { chat_id: chat, text: card(e, p, sec, inv, reply), parse_mode: "HTML", link_preview_options: { is_disabled: true }, reply_markup: buttons(id, e, sec, inv) });
   await merge("emails", id, { secretary: { ...sec, tgMsg: msg.message_id } });
   return { ok: true, telegram: msg.message_id };
