@@ -191,14 +191,16 @@ async function gemini(prompt: string) {
     const r = await fetch(`${GAPI}/models?pageSize=200&key=${key}`, { signal: AbortSignal.timeout(8000) }).catch(() => null); if (!r?.ok) return null;
     const names: string[] = ((await r.json()).models || []).filter((m: any) => (m.supportedGenerationMethods || []).includes("generateContent"))
       .map((m: any) => String(m.name).replace(/^models\//, "")).filter((n: string) => /flash/.test(n) && !/image|tts|audio|live|thinking|exp|preview|embed/.test(n));
-    const score = (n: string) => (/latest/.test(n) ? 5 : 0) + (/lite/.test(n) ? -3 : 0) + parseFloat((n.match(/gemini-(\d+(?:\.\d+)?)/) || [, "0"])[1]!) * 10;
+    // fast first: flash-lite and 2.x flash answer in a few seconds; the newest models can take 30 s+
+    const ver = (n: string) => parseFloat((n.match(/gemini-(\d+(?:\.\d+)?)/) || [, "0"])[1]!);
+    const score = (n: string) => (/lite/.test(n) ? 50 : 0) + (ver(n) >= 2 && ver(n) < 3 ? 30 : 0) + ver(n) - (/-\d{3}$/.test(n) ? 1 : 0);
     gModels = names.sort((a, b) => score(b) - score(a));
     if (env("GEMINI_MODEL")) gModels.unshift(env("GEMINI_MODEL"));
   }
   const t0 = Date.now();
   for (const m of gModels.slice(0, 3)) {
-    if (Date.now() - t0 > 30000) break;
-    const r = await fetch(`${GAPI}/models/${m}:generateContent?key=${key}`, { method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(20000),
+    if (Date.now() - t0 > 18000) break;
+    const r = await fetch(`${GAPI}/models/${m}:generateContent?key=${key}`, { method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(Math.max(3000, 20000 - (Date.now() - t0))),
       body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { temperature: 0.1, responseMimeType: "application/json" } }) }).catch((e) => { console.log("gemini", m, String(e)); return null; });
     console.log("gemini", m, r?.status, Date.now() - t0, "ms");
     if (!r?.ok) continue;
@@ -206,6 +208,32 @@ async function gemini(prompt: string) {
     try { return JSON.parse(t.replace(/^```(json)?|```$/g, "").trim()); } catch { continue; }
   }
   return null;
+}
+const MONTHS: Record<string, number> = { jan: 1, janv: 1, janvier: 1, january: 1, feb: 2, fev: 2, fevr: 2, fevrier: 2, february: 2, mar: 3, mars: 3, march: 3, apr: 4, avr: 4, avril: 4, april: 4, mai: 5, may: 5, jun: 6, juin: 6, june: 6, jul: 7, juil: 7, juillet: 7, july: 7, aug: 8, aout: 8, august: 8, sep: 9, sept: 9, septembre: 9, september: 9, oct: 10, octobre: 10, october: 10, nov: 11, novembre: 11, november: 11, dec: 12, decembre: 12, december: 12 };
+function quickRead(e: any) {
+  const raw = String(e.body || "") + "\n" + String(e.subject || "");
+  const t = norm(raw.replace(/(\d)(er)\b/gi, "$1"));
+  const out: any = {};
+  // dates: "du 7 au 21 fevrier 2027", "from 7 to 21 february", "7 fevrier au 21 mars 2027", "7/02/2027 - 21/02/2027"
+  const mon = "(" + Object.keys(MONTHS).sort((a, b) => b.length - a.length).join("|") + ")";
+  const iso = (y: number, m: number, d: number) => `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  const yearFor = (m: number, d: number, y?: string) => { if (y) return Number(y.length === 2 ? "20" + y : y); const now = new Date(); const ty = now.getUTCFullYear(); return new Date(Date.UTC(ty, m - 1, d)) < now ? ty + 1 : ty; };
+  let m = t.match(new RegExp(`(\\d{1,2}) ${mon}? ?(?:au|a|to|until|till|-|jusqu au) (\\d{1,2}) ${mon}(?: (\\d{4}))?`));
+  if (m) { const m2 = MONTHS[m[4]], m1 = m[2] ? MONTHS[m[2]] : m2; const y2 = yearFor(m2, +m[3], m[5]); const y1 = m1 > m2 ? y2 - 1 : y2; out.arrival = iso(y1, m1, +m[1]); out.departure = iso(y2, m2, +m[3]); }
+  else { const n = raw.match(/(\d{1,2})[\/.](\d{1,2})[\/.](\d{2,4})\D{1,12}(\d{1,2})[\/.](\d{1,2})[\/.](\d{2,4})/); if (n) { const y = (s: string) => Number(s.length === 2 ? "20" + s : s); out.arrival = iso(y(n[3]), +n[2], +n[1]); out.departure = iso(y(n[6]), +n[5], +n[4]); } }
+  if (out.arrival && !(out.departure > out.arrival)) { delete out.arrival; delete out.departure; }
+  // city: any centre city named in the email
+  const cities = [...new Set((ST.centers || []).filter((c: any) => (c.site || "TN") === e.site).map((c: any) => String(c.city || "")).filter(Boolean))] as string[];
+  const extra = ["Hammamet", "Sousse", "Monastir", "Djerba", "Tunis", "Nabeul", "Mahdia", "Tozeur", "Tabarka", "Zarzis", "Sfax", "Bizerte", "Antalya", "Istanbul", "Alanya", "Bodrum", "Marmaris", "Izmir", "Fethiye", "Side", "Kemer"];
+  const all = [...cities, ...extra.filter((x) => !cities.some((c) => norm(c) === norm(x)))].sort((a, b) => b.length - a.length);
+  const hit = all.find((c) => { const n2 = norm(c).replace(/^grand /, ""); return n2.length > 2 && new RegExp(`\\b${n2}\\b`).test(t); });
+  if (hit) out.city = hit;
+  const ph = raw.match(/(\+|00)\s?\d[\d\s().-]{7,18}\d/); if (ph) out.phone = "+" + ph[0].replace(/^(\+|00)/, "").replace(/\D/g, "");
+  const pw = t.match(/(\d) (?:fois|seances?|times|sessions?|dialyses?) (?:par|per|a la|a) (?:semaine|week)|(\d) ?x ?(?:par|per|\/) ?(?:semaine|week)/); if (pw) out.perWeek = Number(pw[1] || pw[2]);
+  const hr = t.match(/\b([345])(?: ?h| heures?| hours?)\b/); if (hr) out.hours = hr[1] + " h";
+  const nameM = raw.match(/[Jj]e m.?appelle ([A-ZÀ-Ý][\p{L}'-]+(?: [A-ZÀ-Ý][\p{L}'-]+){0,2})|[Mm]y name is ([A-Z][\p{L}'-]+(?: [A-Z][\p{L}'-]+){0,2})/u); if (nameM) out.name = nameM[1] || nameM[2];
+  if (/fran[cç]ais|france/i.test(raw)) out.nationality = "French"; else if (/belg/i.test(raw)) out.nationality = "Belgian"; else if (/allemand|german|deutsch/i.test(raw)) out.nationality = "German";
+  return out;
 }
 async function readEmail(e: any) {
   const prompt = `You are the secretary of a holiday-dialysis travel service (${siteName(e.site)}). Read this email and answer with JSON only:
@@ -236,9 +264,10 @@ function suggestCentres(site: string, city: string, partners: string[]) {
   const nc = norm(city);
   const inCity = nc ? all.filter((c: any) => { const x = norm(c.city); return x && (x === nc || x.includes(nc) || nc.includes(x)); }) : [];
   const rank = (c: any) => (partners.includes(c.name) ? 0 : 1);
-  const pool = [...inCity].sort((a, b) => rank(a) - rank(b));
-  for (const pn of partners) { const c = all.find((x: any) => x.name === pn); if (c && !pool.includes(c)) pool.push(c); }
-  return pool.slice(0, 6).map((c: any) => ({ name: c.name, city: c.city || "", phone: c.phone || "", partner: partners.includes(c.name) }));
+  const pool = [...inCity].sort((a, b) => rank(a) - rank(b)).slice(0, 5);
+  const out = pool.map((c: any) => ({ name: c.name, city: c.city || "", phone: c.phone || "", partner: partners.includes(c.name), inCity: true }));
+  for (const pn of partners) { const c = all.find((x: any) => x.name === pn); if (c && !pool.includes(c)) out.push({ name: c.name, city: c.city || "", phone: c.phone || "", partner: true, inCity: false }); }
+  return out.slice(0, 7);
 }
 
 // ---------- invoice ----------
@@ -349,7 +378,8 @@ async function processEmail(id: string, force = false) {
 async function prepare(id: string, e: any, chat: number, force: boolean) {
 
   console.log("secretary: reading", id);
-  const x = (await readEmail(e)) || {};
+  const q = quickRead(e), g = (await readEmail(e)) || {};
+  const x: any = { ...q, ...Object.fromEntries(Object.entries(g).filter(([, v]) => v !== "" && v !== null && v !== undefined)) };
   console.log("secretary: read done", !!x.summary);
   if (x.isPatientRequest === false && !e.patientId && !force) { await merge("emails", id, { secretary: { at: nowISO(), status: "skipped", summary: x.summary || "" } }); return { skipped: "not a patient request" }; }
 
@@ -379,7 +409,7 @@ async function prepare(id: string, e: any, chat: number, force: boolean) {
   // centre suggestion
   const partners = await partnerCentres();
   const options = suggestCentres(e.site, p?.city || x.city || "", partners);
-  const centre = options[0] || null;
+  const centre = options.find((o: any) => o.inCity) || null; // never a centre in another city by default
 
   // invoice (only when the dates are known)
   let inv: any = null, invId = "";
