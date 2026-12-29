@@ -185,7 +185,7 @@ const stripInvoiceLine = (text: string) => text.split("\n\n").filter((p) => !/(f
 // ---------- Gemini (optional) ----------
 const GAPI = "https://generativelanguage.googleapis.com/v1beta";
 let gModels: string[] = [];
-async function gemini(prompt: string) {
+async function gemini(prompt: string, opt: { parts?: any[]; budget?: number; smart?: boolean; temperature?: number } = {}) {
   const key = env("GEMINI_API_KEY"); if (!key) return null;
   if (!gModels.length) {
     const r = await fetch(`${GAPI}/models?pageSize=200&key=${key}`, { signal: AbortSignal.timeout(8000) }).catch(() => null); if (!r?.ok) return null;
@@ -197,17 +197,31 @@ async function gemini(prompt: string) {
     gModels = names.sort((a, b) => score(b) - score(a));
     if (env("GEMINI_MODEL")) gModels.unshift(env("GEMINI_MODEL"));
   }
-  const t0 = Date.now();
-  for (const m of gModels.slice(0, 3)) {
-    if (Date.now() - t0 > 18000) break;
-    const r = await fetch(`${GAPI}/models/${m}:generateContent?key=${key}`, { method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(Math.max(3000, 20000 - (Date.now() - t0))),
-      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { temperature: 0.1, responseMimeType: "application/json" } }) }).catch((e) => { console.log("gemini", m, String(e)); return null; });
+  const t0 = Date.now(), budget = opt.budget || 20000;
+  // for chat: a full 2.x flash first (better writing), then the lite ones
+  const order = opt.smart ? [...gModels.filter((n) => /2\.\d-flash$|2\.\d-flash-latest|flash-latest/.test(n) && !/lite/.test(n)), ...gModels].filter((n, i, a) => a.indexOf(n) === i) : gModels;
+  for (const m of order.slice(0, 3)) {
+    if (Date.now() - t0 > budget - 2000) break;
+    const r = await fetch(`${GAPI}/models/${m}:generateContent?key=${key}`, { method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(Math.max(3000, budget - (Date.now() - t0))),
+      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }, ...(opt.parts || [])] }], generationConfig: { temperature: opt.temperature ?? 0.1, responseMimeType: "application/json" } }) }).catch((e) => { console.log("gemini", m, String(e)); return null; });
     console.log("gemini", m, r?.status, Date.now() - t0, "ms");
     if (!r?.ok) continue;
     const t = (await r.json())?.candidates?.[0]?.content?.parts?.map((x: any) => x.text).join("") || "";
     try { return JSON.parse(t.replace(/^```(json)?|```$/g, "").trim()); } catch { continue; }
   }
   return null;
+}
+// Claude (optional): when ANTHROPIC_API_KEY is set, the chat uses Claude instead of Gemini (voice notes are still heard by Gemini first).
+async function claude(prompt: string, budget = 28000) {
+  const key = env("ANTHROPIC_API_KEY"); if (!key) return null;
+  const r = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", signal: AbortSignal.timeout(budget),
+    headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+    body: JSON.stringify({ model: env("CLAUDE_MODEL", "claude-sonnet-5-5"), max_tokens: 2500, messages: [{ role: "user", content: prompt + "\n\nReply with the JSON object only, no other text." }] }) }).catch((e) => { console.log("claude", String(e)); return null; });
+  console.log("claude", r?.status);
+  if (!r?.ok) { if (r) console.log("claude error", (await r.text()).slice(0, 300)); return null; }
+  const txt = ((await r.json()).content || []).map((c: any) => c.text || "").join("");
+  const s = txt.indexOf("{"), e = txt.lastIndexOf("}");
+  try { return JSON.parse(txt.slice(s, e + 1)); } catch { return null; }
 }
 const MONTHS: Record<string, number> = { jan: 1, janv: 1, janvier: 1, january: 1, feb: 2, fev: 2, fevr: 2, fevrier: 2, february: 2, mar: 3, mars: 3, march: 3, apr: 4, avr: 4, avril: 4, april: 4, mai: 5, may: 5, jun: 6, juin: 6, june: 6, jul: 7, juil: 7, juillet: 7, july: 7, aug: 8, aout: 8, august: 8, sep: 9, sept: 9, septembre: 9, september: 9, oct: 10, octobre: 10, october: 10, nov: 11, novembre: 11, november: 11, dec: 12, decembre: 12, december: 12 };
 function quickRead(e: any) {
@@ -501,7 +515,7 @@ async function act(kind: string, id: string, chat: number, extra = "") {
     await tg("editMessageReplyMarkup", { chat_id: chat, message_id: sec.tgMsg, reply_markup: { inline_keyboard: [...rows, [{ text: "⬅️ Back", callback_data: `bk|${id}` }]] } });
     return "Choose the centre";
   }
-  if (kind === "bk") { await refreshCard(id, chat); return "OK"; }
+  if (kind === "bk") { await refreshCard(id, chat); return "Cancelled"; }
   if (kind === "cs") {
     const o = sec.options?.[Number(extra)]; if (!o) return "Not found";
     await merge("emails", id, { secretary: { ...sec, centre: o.name } }); await refreshCard(id, chat); return o.name;
@@ -560,24 +574,142 @@ async function onUpdate(u: any) {
     if (["ok", "rp", "ce"].includes(k) || /\[to confirm\]|No email|Error/.test(res)) await tg("sendMessage", { chat_id: chatId, text: res, reply_to_message_id: cb.message?.message_id }).catch(() => {});
     return;
   }
-  if (m?.reply_to_message && m.text) { // new text for a draft
-    const { data } = await sb.from("records").select("id,data").eq("collection", "emails").eq("data->secretary->>tgMsg", String(m.reply_to_message.message_id)).maybeSingle();
-    if (!data) { await tg("sendMessage", { chat_id: chatId, text: "Reply to one of my client messages to change its draft." }); return; }
-    let text = m.text.trim();
-    const inv = data.data.secretary?.invoiceId ? await getDoc("invoices", data.data.secretary.invoiceId) : null;
-    if (inv && !/(facture proforma|proforma invoice|فاتورة أولية)/i.test(text)) text = withInvoiceLine(text, data.data.secretary?.lang || "en", inv);
-    await merge("emails", data.id, { draftReply: text });
-    await refreshCard(data.id, chatId, "✏️ Reply updated – tap ✅ to send it.");
-    await tg("sendMessage", { chat_id: chatId, text: "✏️ Draft updated.", reply_to_message_id: m.message_id });
-    return;
-  }
   if (m?.text && /^\/pending/.test(m.text)) {
     const { data } = await sb.from("records").select("id,data").eq("collection", "emails").eq("data->secretary->>status", "waiting");
     const l = (data || []).sort((a: any, b: any) => String(b.data.receivedAt).localeCompare(String(a.data.receivedAt))).slice(0, 15);
     await tg("sendMessage", { chat_id: chatId, parse_mode: "HTML", text: l.length ? `<b>${l.length} waiting for you</b>\n` + l.map((r: any) => `• ${esc(r.data.fromName || r.data.from)} – ${esc(String(r.data.subject || "").slice(0, 50))} (${fmtDate(r.data.receivedAt)})`).join("\n") : "Nothing waiting 👍" });
     return;
   }
-  if (m?.text) await tg("sendMessage", { chat_id: chatId, text: "I send you each new patient email with buttons. Tap ✅ to send the prepared reply, or answer one of my messages with new text to change the reply.\n/pending – clients waiting for you" });
+  if (m?.text && /^\/(help|start)/.test(m.text)) { await tg("sendMessage", { chat_id: chatId, text: HELP }); return; }
+  if (m && (m.text || m.voice || m.audio)) { await chat(m, chatId); return; }
+}
+
+// ---------- chat: talk to the secretary like to a person ----------
+const HELP = "Talk to me normally (text or voice note), for example:\n• \"make the reply shorter\" / \"add that the taxi costs 15 € per trip\"\n• \"use Clinique Azur instead\"\n• \"put 9 sessions on the invoice\" / \"price 180 €\"\n• \"she arrives on 10 Feb now\"\n• \"send it\" (I always ask you to tap ✅ before anything is sent)\n• \"who is waiting?\"\nAnswer one of my client cards to talk about that client.\n/pending – clients waiting for you";
+async function chatMemory() { const { data } = await sb.from("push_config").select("value").eq("key", "secretary-chat").maybeSingle(); return (data?.value || { turns: [] }) as { focus?: string; turns: { u: string; a: string; at: string }[] }; }
+async function saveMemory(v: any) { await sb.from("push_config").upsert({ key: "secretary-chat", value: v }); }
+async function voicePart(m: any) {
+  const f = m.voice || m.audio; if (!f) return null;
+  const info = await tg("getFile", { file_id: f.file_id });
+  const r = await fetch(`https://api.telegram.org/file/bot${TOKEN}/${info.file_path}`, { signal: AbortSignal.timeout(15000) });
+  if (!r.ok) return null;
+  const b = new Uint8Array(await r.arrayBuffer()); if (b.length > 15 * 1024 * 1024) return null;
+  return { inline_data: { mime_type: f.mime_type || "audio/ogg", data: Buffer.from(b).toString("base64") } };
+}
+async function clientContext(id: string) {
+  const e = await getDoc("emails", id); if (!e) return null;
+  const sec = e.secretary || {};
+  const p = sec.patientId || e.patientId ? await getDoc("patients", sec.patientId || e.patientId) : null;
+  const inv = sec.invoiceId ? await getDoc("invoices", sec.invoiceId) : null;
+  return { id, e, sec, p, inv };
+}
+async function chat(m: any, chatId: number) {
+  await loadContext();
+  tg("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
+  const mem = await chatMemory();
+  // which client? the card answered, else the one we were talking about, else the newest waiting
+  let focus = "";
+  if (m.reply_to_message) { const { data } = await sb.from("records").select("id").eq("collection", "emails").eq("data->secretary->>tgMsg", String(m.reply_to_message.message_id)).maybeSingle(); focus = data?.id || ""; }
+  const { data: wl } = await sb.from("records").select("id,data").eq("collection", "emails").in("data->secretary->>status", ["waiting", "done"]).order("updated_at", { ascending: false }).limit(25);
+  const waiting = (wl || []).map((r: any) => ({ id: r.id, name: r.data.fromName || r.data.from, subject: r.data.subject, status: r.data.secretary?.status, received: r.data.receivedAt })).slice(0, 15);
+  if (!focus) focus = mem.focus && waiting.some((w) => w.id === mem.focus) ? mem.focus : (waiting.find((w) => w.status === "waiting")?.id || "");
+  const ctx = focus ? await clientContext(focus) : null;
+  const voice = await voicePart(m).catch(() => null);
+  if ((m.voice || m.audio) && !voice) { await tg("sendMessage", { chat_id: chatId, text: "I couldn't hear that voice note – could you type it?" }); return; }
+  const centres = (ST.centers || []).filter((c: any) => (c.site || "TN") === (ctx?.e.site || "TN")).map((c: any) => `${c.name} (${c.city || "?"})`).join("; ");
+  const partners = await partnerCentres();
+  const s = siteSet(ctx?.e.site || "TN");
+  const prompt = `You are the personal secretary of the owner of Dialysis Worldwide (Dialyse Tunisie, Dialysis Turkey): a service that books holiday hemodialysis sessions for international patients in partner centres. The owner is chatting with you on Telegram${voice ? " (voice note attached: listen to it)" : ""}. Understand English, French, Tunisian Arabic/Arabic. Answer the owner briefly in the language he used. Today is ${today()}.
+
+You can change things for the CURRENT CLIENT by returning actions. Never send anything yourself: to send, return {"type":"send"} and the owner will tap a confirm button.
+Actions (JSON objects in "actions"):
+- {"type":"edit_reply","text":"<the FULL new email>"}: rewrite the reply email to the patient following the owner's instruction. Keep the patient's language (${ctx?.sec.lang || "the patient's"}), keep the greeting/signature style, keep facts unchanged unless told, keep the proforma-invoice sentence if there is an invoice (update its numbers if the invoice changes), keep "[à confirmer]/[to confirm]" for unknown facts, no medical advice. If the owner dictates a whole new email, use it as given (fix only typos).
+- {"type":"set_centre","name":"<exact name from the centre list>"}
+- {"type":"edit_invoice","sessions":<number or null>,"unit":<price per session or null>,"currency":"EUR|TND|...|null","extra":[{"desc":"...","qty":1,"unit":15}]}: extra = additional lines to ADD (taxi, lab tests…); use [] if none.
+- {"type":"set_patient","fields":{"arrival":"YYYY-MM-DD","departure":"YYYY-MM-DD","city":"","perWeek":3,"hours":"4 h","phone":"","email":"","name":""}} (only the fields to change)
+- {"type":"send","what":"all|reply|centre"}: when the owner says send / confirm / envoie / ابعث. "all" = reply + invoice + centre.
+- {"type":"ignore"}: when the owner says to drop / ignore this client.
+- {"type":"focus","emailId":"<id from the waiting list>"}: when the owner talks about another client (by name).
+If he only asks a question, answer it from the data below with no actions. Do not invent prices, centres or dates. If the request is unclear, ask one short question.
+
+CURRENT CLIENT${ctx ? "" : ": none"}
+${ctx ? JSON.stringify({ emailId: ctx.id, site: ctx.e.site, from: ctx.e.fromName || ctx.e.from, subject: ctx.e.subject, received: ctx.e.receivedAt, status: ctx.sec.status, summary: ctx.sec.summary, patient: ctx.p ? { name: ctx.p.name, email: ctx.p.email, phone: ctx.p.phone, nationality: ctx.p.nationality, arrival: ctx.p.arrival, departure: ctx.p.departure, city: ctx.p.city, perWeek: ctx.p.perWeek, hours: ctx.p.hours, stage: ctx.p.stage } : null, centre: ctx.sec.centre, centreIsPartner: partners.includes(ctx.sec.centre), invoice: ctx.inv ? { number: ctx.inv.number, items: ctx.inv.items, currency: ctx.inv.currency, total: invTotal(ctx.inv) } : null, patientEmail: String(ctx.e.body || "").slice(0, 2500), currentReply: ctx.e.draftReply || "" }) : ""}
+
+WAITING / RECENT CLIENTS: ${JSON.stringify(waiting)}
+CENTRES (${ctx?.e.site || "TN"}): ${centres.slice(0, 6000)}
+PARTNER CENTRES (can receive patients in their window): ${partners.join(", ") || "none"}
+PRICE PER SESSION (settings): ${s.price ? money(s.price, s.currency) : "not set"}
+RECENT CHAT: ${JSON.stringify(mem.turns.slice(-6))}
+OWNER SAYS: ${m.text || m.caption || "(voice note)"}
+
+Answer with JSON only: {"heard":"what the owner said (transcribe the voice note, else repeat)","say":"your short answer to the owner","actions":[...]}`;
+  let out: any = null;
+  if (env("ANTHROPIC_API_KEY")) {
+    let heard = m.text || m.caption || "";
+    if (voice) { const h = await gemini('Transcribe this voice note exactly (it may be French, English or Tunisian Arabic). JSON: {"text":"..."}', { parts: [voice], budget: 15000 }).catch(() => null); heard = h?.text || ""; }
+    if (heard) { out = await claude(prompt.replace(`OWNER SAYS: ${m.text || m.caption || "(voice note)"}`, `OWNER SAYS: ${heard}`).replace(" (voice note attached: listen to it)", "")).catch(() => null); if (out && !out.heard) out.heard = heard; }
+  }
+  if (!out) out = await gemini(prompt, { parts: voice ? [voice] : [], budget: 28000, smart: true, temperature: 0.3 }).catch(() => null);
+  if (!out) {
+    // no AI available: answering a card with text still replaces the draft, like before
+    if (ctx && m.text && m.reply_to_message && m.text.length > 60) {
+      let text = m.text.trim(); if (ctx.inv && !/(facture proforma|proforma invoice|فاتورة أولية)/i.test(text)) text = withInvoiceLine(text, ctx.sec.lang || "en", ctx.inv);
+      await merge("emails", ctx.id, { draftReply: text }); await refreshCard(ctx.id, chatId, "✏️ Reply updated – tap ✅ to send it.");
+      await tg("sendMessage", { chat_id: chatId, text: "✏️ I replaced the reply with your text.", reply_to_message_id: m.message_id }); return;
+    }
+    await tg("sendMessage", { chat_id: chatId, text: "Sorry, my brain (Gemini) didn't answer in time. Try again in a moment, or answer a client card with the full new reply text." }); return;
+  }
+  const done: string[] = []; let cur = ctx; const buttonsOut: any[] = [];
+  for (const a of Array.isArray(out.actions) ? out.actions : []) {
+    try {
+      if (a.type === "focus" && a.emailId) { cur = await clientContext(String(a.emailId)); if (cur) { focus = cur.id; done.push(`📌 Now on ${cur.p?.name || cur.e.fromName || cur.e.from}`); } continue; }
+      if (!cur) continue;
+      if (a.type === "edit_reply" && a.text) { await merge("emails", cur.id, { draftReply: String(a.text).trim() }); cur.e.draftReply = String(a.text).trim(); done.push("✏️ Reply updated"); }
+      if (a.type === "set_centre" && a.name) {
+        const c = (ST.centers || []).find((x: any) => x.name === a.name) || (ST.centers || []).find((x: any) => norm(x.name).includes(norm(a.name)) || norm(a.name).includes(norm(x.name)));
+        if (!c) { done.push(`❓ I don't know the centre "${a.name}"`); continue; }
+        const opts = [...(cur.sec.options || [])]; if (!opts.some((o: any) => o.name === c.name)) opts.unshift({ name: c.name, city: c.city || "", phone: c.phone || "", partner: partners.includes(c.name), inCity: true });
+        cur.sec = { ...cur.sec, centre: c.name, options: opts }; await merge("emails", cur.id, { secretary: cur.sec });
+        done.push(`🏥 Centre: ${c.name}${partners.includes(c.name) ? " (partner ✅)" : " (not a partner yet)"}`);
+      }
+      if (a.type === "set_patient" && a.fields && cur.p) {
+        const f: any = {}; for (const [k, v] of Object.entries(a.fields)) if (["arrival", "departure", "city", "perWeek", "hours", "phone", "email", "name", "nationality", "hotel"].includes(k) && v !== "" && v !== null) f[k] = k === "perWeek" ? Number(v) : v;
+        if (Object.keys(f).length) { cur.p = { ...cur.p, ...f }; await merge("patients", cur.sec.patientId || cur.e.patientId, f); done.push("👤 Patient updated: " + Object.keys(f).join(", "));
+          if (cur.inv?.draft && (f.arrival || f.departure || f.perWeek)) { const n = sessionsFor(cur.p); if (n) { const items = [...cur.inv.items]; items[0] = { ...items[0], qty: n, desc: `Hemodialysis session (${cur.p.hours || "4 h"}), ${fmtDate(cur.p.arrival)} – ${fmtDate(cur.p.departure)}` }; cur.inv = { ...cur.inv, items }; await merge("invoices", cur.sec.invoiceId, { items }); done.push(`🧾 Invoice: ${n} sessions`); } } }
+      }
+      if (a.type === "edit_invoice") {
+        let inv = cur.inv, invId = cur.sec.invoiceId;
+        if (!inv && cur.p) { const invoices = await list("invoices"); const ss = siteSet(cur.e.site); inv = { number: nextNumber(cur.e.site, invoices), patientId: cur.p.id || cur.sec.patientId, site: cur.e.site, currency: ss.currency || "EUR", issued: today(), due: new Date(Date.now() + 14 * 864e5).toISOString().slice(0, 10), items: [{ desc: `Hemodialysis session (${cur.p.hours || "4 h"})${cur.p.arrival ? `, ${fmtDate(cur.p.arrival)} – ${fmtDate(cur.p.departure)}` : ""}`, qty: sessionsFor(cur.p) || 1, unit: Number(ss.price) || 0 }], status: "unpaid", draft: true, proforma: true, note: "Proforma invoice – final amount confirmed after the centre's confirmation.", source: "secretary", emailId: cur.id, createdAt: nowISO() }; invId = rid(); }
+        if (!inv) { done.push("❓ No patient file to invoice yet"); continue; }
+        const items = [...(inv.items || [])];
+        if (a.sessions) items[0] = { ...items[0], qty: Number(a.sessions) };
+        if (a.unit) items[0] = { ...items[0], unit: Number(a.unit) };
+        for (const x of Array.isArray(a.extra) ? a.extra : []) if (x?.desc) items.push({ desc: String(x.desc), qty: Number(x.qty) || 1, unit: Number(x.unit) || 0 });
+        inv = { ...inv, items, currency: a.currency || inv.currency };
+        await put("invoices", invId, inv); cur.inv = inv;
+        if (invId !== cur.sec.invoiceId) { cur.sec = { ...cur.sec, invoiceId: invId }; await merge("emails", cur.id, { secretary: cur.sec }); }
+        if (!(out.actions || []).some((b: any) => b.type === "edit_reply")) { const txt = withInvoiceLine(stripInvoiceLine(cur.e.draftReply || ""), cur.sec.lang || "en", inv); await merge("emails", cur.id, { draftReply: txt }); cur.e.draftReply = txt; }
+        done.push(`🧾 Invoice ${inv.number}: ${money(invTotal(inv), inv.currency)}`);
+      }
+      if (a.type === "send") {
+        const w = a.what === "reply" ? "rp" : a.what === "centre" ? "ce" : "ok";
+        const label = w === "rp" ? "send the reply" : w === "ce" ? `send the patient to ${cur.sec.centre}` : `send the reply${cur.inv ? " + invoice" : ""}${partners.includes(cur.sec.centre) ? " + centre" : ""}`;
+        buttonsOut.push([{ text: `✅ Yes, ${label}`, callback_data: `${w}|${cur.id}` }], [{ text: "Cancel", callback_data: `bk|${cur.id}` }]);
+      }
+      if (a.type === "ignore") buttonsOut.push([{ text: "🚫 Yes, ignore this client", callback_data: `ig|${cur.id}` }], [{ text: "Cancel", callback_data: `bk|${cur.id}` }]);
+    } catch (err) { done.push("❌ " + String((err as Error).message).slice(0, 120)); }
+  }
+  if (cur?.sec?.tgMsg && done.some((d) => /^(✏️|🏥|🧾|👤)/.test(d))) await refreshCard(cur.id, chatId, "✏️ Updated from our chat – tap ✅ to send.");
+  const changedReply = done.includes("✏️ Reply updated") || done.some((d) => d.startsWith("🧾"));
+  let text = `${esc(out.say || "OK")}`;
+  if (voice && out.heard) text = `🎤 <i>${esc(String(out.heard).slice(0, 300))}</i>\n\n` + text;
+  if (done.length) text += "\n\n" + done.map(esc).join("\n");
+  if (changedReply && cur) text += `\n\n<b>New reply:</b>\n<blockquote expandable>${esc(String(cur.e.draftReply || "").slice(0, 2500))}</blockquote>`;
+  if (cur && !buttonsOut.length && changedReply && cur.sec.status === "waiting" && cur.e.site === "TN") buttonsOut.push([{ text: "✅ Send now", callback_data: `ok|${cur.id}` }]);
+  if (buttonsOut.length && buttonsOut.some((r) => r[0].callback_data.startsWith("ok|") || r[0].callback_data.startsWith("rp|")) && /\[(to confirm|à confirmer|للتأكيد)\]/i.test(cur?.e.draftReply || "")) text += "\n\n⚠️ The reply still has [to confirm] parts – tell me what to put there first.";
+  await tg("sendMessage", { chat_id: chatId, text: text.slice(0, 4090), parse_mode: "HTML", reply_to_message_id: m.message_id, ...(buttonsOut.length ? { reply_markup: { inline_keyboard: buttonsOut } } : {}) });
+  mem.turns = [...mem.turns, { u: String(out.heard || m.text || "").slice(0, 300), a: String(out.say || "").slice(0, 300) + (done.length ? " [" + done.join("; ").slice(0, 200) + "]" : ""), at: nowISO() }].slice(-8);
+  mem.focus = cur?.id || focus; await saveMemory(mem);
 }
 
 // ---------- 3. from the app ----------
@@ -610,7 +742,7 @@ Deno.serve(async (req) => {
     if (!(await isAdmin(req))) return json({ error: "Sign in again." }, 401);
     if (b.action === "status") {
       const st = (await getDoc("settings", "main")) || {};
-      return json({ token: !!TOKEN, gemini: !!env("GEMINI_API_KEY"), linked: !!st.telegram?.chatId, chatName: st.telegram?.chatName || "", bot: st.telegram?.bot || "" });
+      return json({ token: !!TOKEN, gemini: !!env("GEMINI_API_KEY"), claude: !!env("ANTHROPIC_API_KEY"), linked: !!st.telegram?.chatId, chatName: st.telegram?.chatName || "", bot: st.telegram?.bot || "" });
     }
     if (b.action === "link") return json(await link());
     if (b.action === "test") {
