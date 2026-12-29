@@ -390,6 +390,9 @@ async function prepare(id: string, e: any, chat: number, force: boolean) {
   if (!p && from && !/formsubmit|noreply|no-reply/.test(from)) p = patients.find((q) => String(q.email || "").toLowerCase() === from);
   const xPhone = String(x.phone || "").replace(/\D/g, "").slice(-9);
   if (!p && xPhone.length >= 8) p = patients.find((q) => String(q.phone || "").replace(/\D/g, "").endsWith(xPhone));
+  // same address but clearly another person (agency, insurer, relative writing for several patients) → new patient
+  const words = (s: unknown) => new Set(norm(s).split(" ").filter((w) => w.length > 2));
+  if (p && !e.patientId && okName(x.name)) { const a = words(x.name), b = words(p.name); if (a.size && b.size && ![...a].some((w) => b.has(w))) p = null; }
   let created = false;
   const fields = ["name", "email", "phone", "nationality", "lang", "arrival", "departure", "perWeek", "hours", "mode", "city", "hotel", "transfer"];
   if (!p && e.kind === "application") {
